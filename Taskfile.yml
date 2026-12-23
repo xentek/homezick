@@ -175,3 +175,126 @@ tasks:
         msg: zig not installed.
     cmds:
       - zig fmt --check build.zig src
+
+  latest:
+    desc: Download the latest release artifact
+    vars:
+      LATEST_TAG:
+        sh: gh release view --latest --quiet --json tagName --jq .tagName
+      ARTIFACT: '{{ .ARTIFACT | default "" }}'
+    preconditions:
+      - sh: command -v gh
+        msg: "gh (GitHub CLI) not installed. Required for release lookup."
+      - sh: command -v jq
+        msg: "jq not installed."
+      - sh: command -v sha256sum || command -v shasum
+        msg: "sha256sum or shasum not installed."
+    cmds:
+      - |
+        mkdir -p dist-latest
+        tag="{{.LATEST_TAG}}"
+        echo "Latest release: $tag"
+        if [ "$ARTIFACT" = "all" ]; then
+          gh release download "$tag" --dir dist-latest
+          echo "Downloaded all artifacts to dist-latest/"
+        elif [ -n "$ARTIFACT" ]; then
+          gh release download "$tag" --clobber --dir dist-latest --pattern "{{.ARTIFACT | shellQuote}}"
+          echo "Downloaded $ARTIFACT from $tag"
+        else
+          case "{{.PLATFORM | default "auto"}}" in
+            native)
+              case "$(uname -s)-$(uname -m)" in
+                Linux-x86_64)    pattern="homezick-*-linux-x86_64.tar.gz" ;;
+                Linux-aarch64)   pattern="homezick-*-linux-arm64.tar.gz" ;;
+                Darwin-x86_64)   pattern="homezick-*-macos-x86_64.tar.gz" ;;
+                Darwin-arm64)    pattern="homezick-*-macos-arm64.tar.gz" ;;
+                *) echo "Unknown platform, use ARTIFACT= or PLATFORM=native"; exit 1 ;;
+              esac ;;
+            *)
+              case "$(uname -s)-$(uname -m)" in
+                Linux-x86_64)    pattern="homezick-*-linux-x86_64.tar.gz" ;;
+                Linux-aarch64)   pattern="homezick-*-linux-arm64.tar.gz" ;;
+                Darwin-x86_64)   pattern="homezick-*-macos-x86_64.tar.gz" ;;
+                Darwin-arm64)    pattern="homezick-*-macos-arm64.tar.gz" ;;
+                *) echo "Unknown platform, downloading all binaries"; pattern="*.tar.gz" ;;
+              esac ;;
+          esac
+          gh release download "$tag" --clobber --dir dist-latest --pattern "$pattern"
+          echo "Downloaded $pattern from $tag"
+        fi
+
+  verify:
+    desc: Verify the latest release using Cosign sigstore signatures
+    deps: [latest]
+    vars:
+      TAG: '{{ .TAG | default "v0.0.0" }}'
+    preconditions:
+      - sh: command -v cosign
+        msg: "cosign not installed. Install from https://sigstore.dev"
+      - sh: command -v jq
+        msg: "jq not installed."
+      - sh: command -v sha256sum || command -v shasum
+        msg: "sha256sum or shasum not installed."
+    cmds:
+      - |
+        echo "=== Verifying latest release ==="
+        cd dist-latest || cd dist
+        echo ""
+        echo "--- SHA-256 checksums ---"
+        sha256sum --check SHA256SUMS
+        echo ""
+        echo "--- Cosign signature ---"
+        cosign verify-blob SHA256SUMS \
+          --bundle SHA256SUMS.sigstore.json \
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+          --certificate-identity "https://github.com/xentek/homezick/.github/workflows/ci.yml@refs/tags/{{.TAG}}"
+        echo ""
+        echo "=== Release verified ==="
+
+  report:
+    desc: Inspect SARIF, SBOM and evidence-index from the latest release
+    deps: [latest]
+    vars:
+      TAG: '{{ .TAG | default "v0.0.0" }}'
+    preconditions:
+      - sh: command -v jq
+        msg: "jq not installed."
+      - sh: command -v sha256sum || command -v shasum
+        msg: "sha256sum or shasum not installed."
+    cmds:
+      - |
+        cd dist-latest || cd dist
+        if [ -f evidence-index.json ]; then
+          echo "=== Evidence Index ==="
+          jq -r '"  Tag:            \(.release.tag)",
+                  "  Commit:         \(.release.commit)",
+                  "  Targets:        \(.release.targets | join(\", \"))",
+                  "  Zig version:    \(.toolchain.name) \(.toolchain.version)",
+                  "  Scanner:        \(.scanners.zwanzig.name) \(.scanners.zwanzig.version)",
+                  "  Scanner status: \(.scanners.zwanzig.status)",
+                  "  Rules:          \(.scanners.zwanzig.ruleSelection | join(\", \"))"' evidence-index.json
+          echo ""
+          echo "  Limitations:"
+          jq -r '.limitations[] | "    - \(.)"' evidence-index.json
+          echo ""
+        fi
+        if [ -f sbom.json ]; then
+          echo "=== SBOM ==="
+          jq -r '"  Format:         CycloneDX \(.specVersion)',
+                  "  Components:     \(.components | length)",
+                  "  Dependencies:   \(.dependencies | length)",
+                  "  Vulnerabilities: \(.vulnerabilities | length)"' sbom.json
+          echo "  Components:"
+          jq -r '.components[] | "    - \(.\.name) \(.\.version) (\(.\.type))"' sbom.json
+          echo ""
+        fi
+        if [ -f zwanzig-project.sarif ]; then
+          echo "=== Zwanzig SARIF ==="
+          jq -r '"  Scanner:    \(.runs[0].tool.driver.name) \(.runs[0].tool.driver.version)",
+                  "  Rules:      \(.runs[0].tool.driver.rules | length) loaded",
+                  "  Results:    \(.runs[0].results | length) findings"' zwanzig-project.sarif
+          echo ""
+          echo "  Findings:"
+          jq -r '.runs[0].results[] | "    [\(.level)] \(.ruleId): \(.message.text)"' zwanzig-project.sarif
+          echo ""
+        fi

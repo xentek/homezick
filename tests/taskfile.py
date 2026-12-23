@@ -23,12 +23,31 @@ class TaskTests(unittest.TestCase):
         self.bin = self.repo / "tools"
         self.bin.mkdir()
         (self.bin / "task").symlink_to(TASK)
-        for name in ("sh bash rm mkdir mktemp cmp cp grep ls chmod ln readlink cat find mv wc touch dirname rmdir id stat awk jq tar gzip").split():
+        for name in ("sh bash rm mkdir mktemp cmp cp grep ls chmod ln readlink cat find mv wc touch dirname rmdir id stat awk tar gzip").split():
             (self.bin / name).symlink_to(shutil.which(name))
         self.checksum_tool = "sha256sum" if shutil.which("sha256sum") else "shasum"
         (self.bin / self.checksum_tool).symlink_to(shutil.which(self.checksum_tool))
-        for name in ("git", "kcov"):
-            self.tool(name, "exit 0\n")
+        for name in ("git", "kcov", "gh", "cosign", "jq", "curl"):
+            self.tool(name, r'''
+#!/bin/sh
+set -eu
+filter=""
+i=2
+while [ $i -le $# ]; do
+    eval "arg=\${$i}"
+    if [ "$arg" = "--jq" ]; then
+        i=$((i + 1))
+        eval "filter=\${$i}"
+        break
+    fi
+    i=$((i + 1))
+done
+if [ -n "$filter" ] && echo "$filter" | grep -q "tagName"; then
+    echo "v0.20.0"
+else
+    echo '{"tagName":"v0.20.0"}'
+fi
+'''.strip())
         self.tool("uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n')
         self.tool("python3", 'printf "%s\\n" "$*" >> calls\n')
         self.tool("zig", r'''
@@ -150,6 +169,112 @@ printf '%s %s\n' "$target" "$tag" > "$prefix/bin/homezick"
     def test_package_missing_tool(self):
         (self.bin / "tar").unlink()
         self.assertIn("tar not installed.", self.run_task("package", ok=False))
+
+    def test_latest_default_platform(self):
+        self.tool("uname", 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n')
+        self.tool("gh", r'''
+#!/bin/sh
+set -eu
+filter=""
+i=2
+while [ $i -le $# ]; do
+    eval "arg=\${$i}"
+    if [ "$arg" = "--jq" ]; then
+        i=$((i + 1))
+        eval "filter=\${$i}"
+        break
+    fi
+    i=$((i + 1))
+done
+if [ -n "$filter" ] && echo "$filter" | grep -q "tagName"; then
+    echo "v0.20.0"
+else
+    case "$2" in download)
+        mkdir -p dist-latest
+        touch dist-latest/homezick-v0.20.0-linux-x86_64.tar.gz
+        ;;
+    esac
+    echo '{"tagName":"v0.20.0"}'
+fi
+''')
+        self.assertIn("Latest release: v0.20.0", self.run_task("latest"))
+        self.assertTrue((self.repo / "dist-latest" / "homezick-v0.20.0-linux-x86_64.tar.gz").exists())
+
+    def test_latest_specific_artifact(self):
+        self.tool("gh", r'''
+#!/bin/sh
+set -eu
+filter=""
+i=2
+while [ $i -le $# ]; do
+    eval "arg=\${$i}"
+    if [ "$arg" = "--jq" ]; then
+        i=$((i + 1))
+        eval "filter=\${$i}"
+        break
+    fi
+    i=$((i + 1))
+done
+if [ -n "$filter" ] && echo "$filter" | grep -q "tagName"; then
+    echo "v0.20.0"
+else
+    case "$2" in download)
+        mkdir -p dist-latest
+        touch "dist-latest/homezick-v0.20.0-linux-arm64.tar.gz"
+        ;;
+    esac
+    echo '{"tagName":"v0.20.0"}'
+fi
+''')
+        self.assertIn("Downloaded homezick-v0.20.0-linux-arm64.tar.gz",
+                      self.run_task("latest", ARTIFACT="homezick-v0.20.0-linux-arm64.tar.gz"))
+        self.assertTrue((self.repo / "dist-latest" / "homezick-v0.20.0-linux-arm64.tar.gz").exists())
+
+    def test_latest_all_artifacts(self):
+        self.tool("gh", r'''
+#!/bin/sh
+set -eu
+filter=""
+i=2
+while [ $i -le $# ]; do
+    eval "arg=\${$i}"
+    if [ "$arg" = "--jq" ]; then
+        i=$((i + 1))
+        eval "filter=\${$i}"
+        break
+    fi
+    i=$((i + 1))
+done
+if [ -n "$filter" ] && echo "$filter" | grep -q "tagName"; then
+    echo "v0.20.0"
+else
+    case "$2" in download)
+        mkdir -p dist-latest
+        touch dist-latest/homezick-v0.20.0-linux-x86_64.tar.gz
+        touch dist-latest/homezick-v0.20.0-linux-arm64.tar.gz
+        ;;
+    esac
+    echo '{"tagName":"v0.20.0"}'
+fi
+''')
+        self.assertIn("Downloaded all artifacts", self.run_task("latest", ARTIFACT="all"))
+
+    def test_latest_missing_gh(self):
+        (self.bin / "gh").unlink()
+        self.assertIn("gh", self.run_task("latest", ok=False))
+
+    def test_latest_missing_jq(self):
+        (self.bin / "jq").unlink()
+        self.assertIn("jq not installed.", self.run_task("latest", ok=False))
+
+    def test_verify_missing_cosign(self):
+        (self.bin / "cosign").unlink()
+        self.assertIn("cosign not installed.", self.run_task("verify", ok=False))
+
+    def test_report_missing_jq(self):
+        (self.bin / "jq").unlink()
+        self.assertIn("jq not installed.", self.run_task("report", ok=False))
+
 
 
 if __name__ == "__main__":
